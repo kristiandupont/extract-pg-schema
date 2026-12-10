@@ -490,7 +490,7 @@ describe("parseViewDefinition", () => {
       ]);
     });
 
-    it("should handle subqueries in FROM clause", async () => {
+    it("should resolve columns of a subquery in FROM to the underlying table", async () => {
       const query = `
         SELECT sub.id, sub.total
         FROM (
@@ -507,18 +507,97 @@ describe("parseViewDefinition", () => {
           viewColumn: "id",
           source: {
             schema: "public",
-            table: "sub",
+            table: "orders",
             column: "id",
           },
         },
         {
           viewColumn: "total",
-          source: {
-            schema: "public",
-            table: "sub",
-            column: "total",
-          },
+          source: undefined,
         },
+      ]);
+    });
+
+    it("should resolve a subquery column that is renamed or unqualified", async () => {
+      const query = `
+        SELECT group_key, sub.v2 AS value
+        FROM (
+          SELECT t.group_key, t.value AS v2 FROM table1 t
+        ) AS sub
+      `;
+
+      const def = await parseViewDefinition(query, "public");
+
+      expect(def).toEqual([
+        {
+          viewColumn: "group_key",
+          source: { schema: "public", table: "table1", column: "group_key" },
+        },
+        {
+          viewColumn: "value",
+          source: { schema: "public", table: "table1", column: "value" },
+        },
+      ]);
+    });
+
+    it("should resolve nested subqueries and subqueries in joins", async () => {
+      const query = `
+        SELECT outer_sub.id, b.name
+        FROM (
+          SELECT inner_sub.id FROM (SELECT a.id FROM table_a a) inner_sub
+        ) outer_sub
+        JOIN (SELECT x.name FROM table_b x) b ON true
+      `;
+
+      const def = await parseViewDefinition(query, "public");
+
+      expect(def).toEqual([
+        {
+          viewColumn: "id",
+          source: { schema: "public", table: "table_a", column: "id" },
+        },
+        {
+          viewColumn: "name",
+          source: { schema: "public", table: "table_b", column: "name" },
+        },
+      ]);
+    });
+
+    it("should resolve a CTE that selects from a subquery", async () => {
+      const query = `
+        WITH cte1 AS (
+          SELECT s.id, s.group_key FROM (SELECT t.id, t.group_key FROM table1 t) s
+        )
+        SELECT c1.group_key FROM cte1 c1
+      `;
+
+      const def = await parseViewDefinition(query, "public");
+
+      expect(def).toEqual([
+        {
+          viewColumn: "group_key",
+          source: { schema: "public", table: "table1", column: "group_key" },
+        },
+      ]);
+    });
+
+    it("should resolve unqualified columns of a subquery, as Postgres prints them", async () => {
+      const query = ` SELECT group_key,
+    max(value) AS max_value
+   FROM ( SELECT table1.id,
+            table1.group_key,
+            table1.value
+           FROM table1) subquery1
+  GROUP BY group_key;`;
+
+      const def = await parseViewDefinition(query, "public");
+
+      expect(def).toEqual([
+        {
+          viewColumn: "group_key",
+          source: { schema: "public", table: "table1", column: "group_key" },
+        },
+        { viewColumn: "max_value", source: undefined },
       ]);
     });
   });
