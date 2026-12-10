@@ -63,7 +63,12 @@ function parseSelectStmt(
   const viewReferences: ViewReference[] = [];
 
   selectAst.fromClause.forEach((fromClause: any) => {
-    const fromTable = fromClause.RangeVar;
+    // A subquery in FROM is a derived table: unqualified columns belong to its alias.
+    const fromTable =
+      fromClause.RangeVar ??
+      (fromClause.RangeSubselect?.alias
+        ? { relname: fromClause.RangeSubselect.alias.aliasname }
+        : undefined);
 
     // const selectTargets = jp.query(selectAst, "$.targetList[*].ResTarget");
     const selectTargets =
@@ -159,6 +164,25 @@ function findAliasDefinitions(node: any): {
   return aliasDefinitions;
 }
 
+// Find subqueries with an alias in the FROM clause, including those inside joins
+function findDerivedTables(node: any): { alias: string; subquery: any }[] {
+  const result: { alias: string; subquery: any }[] = [];
+  const visit = (item: any) => {
+    if (item?.RangeSubselect) {
+      const { alias, subquery } = item.RangeSubselect;
+      if (alias?.aliasname && subquery?.SelectStmt) {
+        result.push({ alias: alias.aliasname, subquery: subquery.SelectStmt });
+      }
+    }
+    if (item?.JoinExpr) {
+      visit(item.JoinExpr.larg);
+      visit(item.JoinExpr.rarg);
+    }
+  };
+  node.fromClause?.forEach(visit);
+  return result;
+}
+
 /**
  * Recursively resolve a ViewReference through CTEs until we reach an actual table.
  * This handles nested CTEs where CTE A references CTE B which references a real table.
@@ -203,6 +227,56 @@ function resolveCteThroughChain(
     viewColumn: viewRef.viewColumn,
     source: resolvedCte.source,
   };
+}
+
+/**
+ * Parse a SELECT, resolving references to derived tables (subqueries in FROM)
+ * and CTEs down to the tables they select from.
+ */
+function parseScopedSelect(
+  selectAst: any,
+  defaultSchema: string,
+  outerAliases: { [alias: string]: { schema: string; table: string } },
+  cteAliases: Record<string, ViewReference[]>,
+): ViewReference[] {
+  if (selectAst.larg && selectAst.rarg) {
+    return [
+      ...parseScopedSelect(
+        selectAst.larg,
+        defaultSchema,
+        outerAliases,
+        cteAliases,
+      ),
+      ...parseScopedSelect(
+        selectAst.rarg,
+        defaultSchema,
+        outerAliases,
+        cteAliases,
+      ),
+    ];
+  }
+
+  const localAliases = Object.fromEntries(
+    findAliasDefinitions(selectAst).map(({ schemaname, relname, alias }) => [
+      alias.aliasname,
+      { schema: schemaname, table: relname },
+    ]),
+  );
+  const aliases = { ...outerAliases, ...localAliases };
+
+  const scopeAliases = { ...cteAliases };
+  for (const { alias, subquery } of findDerivedTables(selectAst)) {
+    scopeAliases[alias] = parseScopedSelect(
+      subquery,
+      defaultSchema,
+      aliases,
+      scopeAliases,
+    );
+  }
+
+  return parseSelectStmt(selectAst, defaultSchema, aliases).map((ref) =>
+    resolveCteThroughChain(ref, scopeAliases),
+  );
 }
 
 async function parseViewDefinition(
@@ -266,48 +340,24 @@ async function parseViewDefinition(
         continue;
       }
 
-      // Find aliases within this CTE's query
-      const cteQueryAliases = findAliasDefinitions(cteQuery);
-      const cteLocalAliases = Object.fromEntries(
-        cteQueryAliases.map(({ schemaname, relname, alias }) => [
-          alias.aliasname,
-          { schema: schemaname, table: relname },
-        ]),
-      );
-
-      // Merge global aliases with CTE-local aliases
-      const mergedAliases = { ...aliases, ...cteLocalAliases };
-
-      // Process the CTE query
-      const cteColumns = parseSelectStmt(
+      // Process the CTE query, resolving derived tables and earlier CTEs
+      const cteColumns = parseScopedSelect(
         cteQuery,
         defaultSchema,
-        mergedAliases,
+        aliases,
+        cteAliases,
       );
 
       cteAliases[cteName] = cteColumns;
     }
   }
 
-  // Find aliases in the main SELECT
-  const mainSelectAliases = findAliasDefinitions(selectAst);
-  const mainLocalAliases = Object.fromEntries(
-    mainSelectAliases.map(({ schemaname, relname, alias }) => [
-      alias.aliasname,
-      { schema: schemaname, table: relname },
-    ]),
-  );
-  const mergedMainAliases = { ...aliases, ...mainLocalAliases };
-
-  const primaryViewReferences = parseSelectStmt(
+  // Resolve each view reference through derived tables and the CTE chain
+  const viewReferences = parseScopedSelect(
     selectAst,
     defaultSchema,
-    mergedMainAliases,
-  );
-
-  // Resolve each view reference through the CTE chain
-  const viewReferences = primaryViewReferences.map((viewReference) =>
-    resolveCteThroughChain(viewReference, cteAliases),
+    aliases,
+    cteAliases,
   );
 
   return viewReferences;
